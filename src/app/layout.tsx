@@ -51,10 +51,10 @@ export const metadata: Metadata = {
       "Websites, made with real care. We design, build, host and look after websites, web apps and digital experiences.",
     images: [
       {
-        url: "/sites/maiacoelho/og.v2.jpg",
+        url: "/sites/maiacoelho/og-maiacoelho.jpg",
         width: 1200,
         height: 630,
-        alt: "MaiaCoelho interactive spatial portfolio.",
+        alt: "MaiaCoelho — Design & Motion Studio.",
       },
     ],
   },
@@ -65,8 +65,8 @@ export const metadata: Metadata = {
       "Websites, made with real care. We design, build, host and look after websites, web apps and digital experiences.",
     images: [
       {
-        url: "/sites/maiacoelho/og.v2.jpg",
-        alt: "MaiaCoelho interactive spatial portfolio.",
+        url: "/sites/maiacoelho/og-maiacoelho.jpg",
+        alt: "MaiaCoelho — Design & Motion Studio.",
       },
     ],
   },
@@ -90,7 +90,7 @@ const jsonLd = {
       legalName: "MaiaCoelho",
       url: "https://maiacoelho.design/",
       logo: "https://maiacoelho.design/sites/maiacoelho/icons/icon-512.png",
-      image: "https://maiacoelho.design/sites/maiacoelho/og.v2.jpg",
+      image: "https://maiacoelho.design/sites/maiacoelho/og-maiacoelho.jpg",
       description:
         "Design & motion studio. Design, build, care and transform: websites, web apps and digital experiences, with real care before and after launch.",
       email: "hello@maiacoelho.design",
