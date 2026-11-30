@@ -19,6 +19,7 @@ const ZONES = [
   { path: "/ironphysique", origin: process.env.ZONE_IRONPHYSIQUE_URL ?? "https://iron-physique-gym.vercel.app" },
   { path: "/vivahype", origin: process.env.ZONE_VIVAHYPE_URL ?? "https://vivahype.vercel.app" },
   { path: "/frogtape", origin: process.env.ZONE_FROGTAPE_URL ?? "https://frogtape.vercel.app" },
+  { path: "/riverhawks", origin: process.env.ZONE_RIVERHAWKS_URL ?? "https://riverhawks.vercel.app" },
 ];
 
 const nextConfig: NextConfig = {
