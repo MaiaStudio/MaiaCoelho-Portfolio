@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Bricolage_Grotesque, DM_Mono } from "next/font/google";
-import "./globals.css";
+import "@/components/sites/maiacoelho/maiacoelho.css";
 
 const bricolage = Bricolage_Grotesque({
   subsets: ["latin"],

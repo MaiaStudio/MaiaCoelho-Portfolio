@@ -3,7 +3,6 @@
 import { useEffect, useRef } from "react";
 import { CONFIG, KIT } from "./config";
 import { initMaiaCoelhoField } from "./engine";
-import "./maiacoelho.css";
 
 export function MaiaCoelhoExperience() {
   const pageRef = useRef<HTMLDivElement>(null);
@@ -11,9 +10,13 @@ export function MaiaCoelhoExperience() {
   useEffect(() => {
     const el = pageRef.current;
     if (!el) return;
-    const handle = initMaiaCoelhoField(el, CONFIG, KIT);
+    let handle: { destroy: () => void } | null = null;
+    const timer = window.setTimeout(() => {
+      handle = initMaiaCoelhoField(el, CONFIG, KIT);
+    }, 0);
     return () => {
-      handle.destroy();
+      window.clearTimeout(timer);
+      handle?.destroy();
     };
   }, []);
 
@@ -35,7 +38,66 @@ export function MaiaCoelhoExperience() {
           data-t-aria="hud.markLabel"
           aria-label="MaiaCoelho, back to start"
         >
-          <i>Maia</i>Coelho
+          <span className="mark__word">
+            <span
+              className="logo-svg"
+              role="img"
+              aria-label="MaiaCoelho"
+              style={{ aspectRatio: "746 / 112" }}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 -4 746 112">
+                <title>MaiaCoelho</title>
+                <g
+                  fill="none"
+                  strokeWidth="14"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  stroke="currentColor"
+                >
+                  <path d="M0 100 V60 A20 20 0 0 1 40 60 V100 M40 60 A20 20 0 0 1 80 60 V100" />
+                  <circle cx="138" cy="70" r="30" />
+                  <path d="M168 40 V100" />
+                  <path d="M200 40 V100" />
+                  <circle cx="258" cy="70" r="30" />
+                  <path d="M288 40 V100" />
+                  <path d="M369 50.7 A30 30 0 1 0 369 89.3" />
+                  <circle cx="428" cy="70" r="30" />
+                  <path d="M482 70 H542 A30 30 0 1 0 535 89.3" />
+                  <path d="M602 60 A20 20 0 0 1 642 60 V100" />
+                  <circle cx="700" cy="70" r="30" />
+                  <path d="M570 4 V100" data-role="accent" stroke="#ff4f1a" />
+                  <path
+                    d="M602 100 V26 C602 12 609 4 619 7"
+                    data-role="accent"
+                    stroke="#ff4f1a"
+                  />
+                </g>
+                <circle
+                  cx="200"
+                  cy="14"
+                  r="7.5"
+                  data-role="accent"
+                  fill="#ff4f1a"
+                />
+              </svg>
+            </span>
+          </span>
+          <span className="mark__symbol" aria-hidden="true">
+            <span className="logo-svg" style={{ aspectRatio: "88 / 88" }}>
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="10 5 88 88">
+                <title>MaiaCoelho</title>
+                <g
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="18"
+                  strokeLinecap="round"
+                >
+                  <path d="M30 76 V24" />
+                  <path d="M58 76 V44 C58 30 66 21 79 25" />
+                </g>
+              </svg>
+            </span>
+          </span>
         </button>
         <div className="hud__right">
           <nav className="hud__nav" data-t-aria="hud.flyTo" aria-label="Fly to">

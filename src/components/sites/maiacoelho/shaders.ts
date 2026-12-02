@@ -1,4 +1,7 @@
 export const vertexShader = /* glsl */ `
+  precision highp float;
+  attribute vec2 position;
+  attribute vec2 uv;
   uniform vec2 uOffset;
   uniform vec2 uSize;
   uniform vec2 uView;
@@ -17,6 +20,7 @@ export const vertexShader = /* glsl */ `
 `;
 
 export const fragmentShader = /* glsl */ `
+  precision highp float;
   uniform sampler2D uMap;
   uniform vec2 uSize;
   uniform float uAspect;
@@ -37,15 +41,19 @@ export const fragmentShader = /* glsl */ `
     vec2 uv = coverAspect(vUv, uAspect);
     uv = (uv - 0.5) * (1.0 - 0.04 * uHover * uZoom) + 0.5;
     vec3 col;
-    col.r = texture2D(uMap, uv + uShift).r;
-    col.g = texture2D(uMap, uv).g;
-    col.b = texture2D(uMap, uv - uShift).b;
+    if (dot(uShift, uShift) > 1e-8) {
+      col.r = texture2D(uMap, uv + uShift).r;
+      col.g = texture2D(uMap, uv).g;
+      col.b = texture2D(uMap, uv - uShift).b;
+    } else {
+      col = texture2D(uMap, uv).rgb;
+    }
     if (uAlt > 0.5) col = mix(col, texture2D(uMap2, uv).rgb, uHover);
     else col = mix(col, col * 1.06 + 0.015, uHover);
     vec2 p = (vUv - 0.5) * uSize;
     vec2 q = abs(p) - uSize * 0.5 + uRadius;
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
-    float a = 1.0 - smoothstep(-1.0, 0.5, d);
+    float a = 1.0 - smoothstep(-1.25, 0.25, d);
     gl_FragColor = vec4(col, a * uReveal);
   }
 `;

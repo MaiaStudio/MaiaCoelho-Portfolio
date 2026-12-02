@@ -23,6 +23,9 @@ const ZONES = [
 ];
 
 const nextConfig: NextConfig = {
+  experimental: {
+    inlineCss: true,
+  },
   async rewrites() {
     return {
       // before this app's own pages and files, so a zone's path always reaches the zone
@@ -55,6 +58,15 @@ const nextConfig: NextConfig = {
           {
             key: "Cache-Control",
             value: "public, max-age=86400, stale-while-revalidate=604800",
+          },
+        ],
+      },
+      {
+        source: "/sites/maiacoelho/(media|brand|audio|icons)/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=31536000, immutable",
           },
         ],
       },

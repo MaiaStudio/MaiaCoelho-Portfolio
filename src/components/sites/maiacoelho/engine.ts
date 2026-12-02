@@ -1,7 +1,3 @@
-import * as THREE from "three";
-import gsap from "gsap";
-import { CustomEase } from "gsap/CustomEase";
-import { SplitText } from "gsap/SplitText";
 import {
   CONFIG,
   KIT,
@@ -12,24 +8,22 @@ import {
   fillTemplate,
   fontStack,
   safeUrl,
-  type FontSpec,
   type MaiaCoelhoConfig,
   type MaiaCoelhoKit,
   type ProjectItem,
   type ServiceItem,
 } from "./config";
-import { parseSvg, svgImage, type RasterizedSvg } from "./logo";
+import { svgImage, type RasterizedSvg } from "./logo";
 import { fragmentShader, vertexShader } from "./shaders";
-import { createSound } from "./sound";
-
-let gsapRegistered = false;
-function ensureGsapPlugins() {
-  if (gsapRegistered) return;
-  gsap.registerPlugin(CustomEase, SplitText);
-  gsap.ticker.lagSmoothing(0);
-  CustomEase.create("maiacoelho", "0.2,0.8,0.1,1");
-  gsapRegistered = true;
-}
+import type { SoundEngine } from "./sound";
+import {
+  createHybridFieldRenderer,
+  type FieldRenderer,
+  type GLTexture,
+  type SharedUniforms,
+  type TileDrawCall,
+  type TileDrawUniforms,
+} from "./webgl";
 
 type TileKind =
   | "hero"
@@ -65,33 +59,35 @@ interface PlacedTile extends LayoutItem {
   anchor?: string;
 }
 
-interface TileUniforms {
-  uMap: { value: THREE.Texture };
-  uSize: { value: THREE.Vector2 };
-  uAspect: { value: number };
-  uHover: { value: number };
-  uReveal: { value: number };
-  uZoom: { value: number };
-  uMap2: { value: THREE.Texture };
-  uAlt: { value: number };
+interface CanvasTileEntry {
+  tex: GLTexture;
+  redraw: () => void;
 }
 
 interface TileRuntime extends PlacedTile {
   cx: number;
   cy: number;
-  meshes: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>[];
   copies: Array<[number, number]>;
-  u: TileUniforms;
+  u: TileDrawUniforms;
   hover: number;
   pulse: number;
   onScreen: boolean;
+  revealDelay: number;
+  revealDur: number;
+  canvasBuilt: boolean;
+  canvasEntry: CanvasTileEntry | null;
+  captionKey?: string;
+  hotBuilt?: boolean;
 }
 
 interface ClipEntry {
   project: ProjectItem;
-  poster: THREE.Texture;
+  poster: GLTexture;
+  posterLoaded: boolean;
+  posterRequested: boolean;
   video: HTMLVideoElement | null;
-  videoTex: THREE.VideoTexture | null;
+  videoTex: GLTexture | null;
+  videoAttached: boolean;
   live: boolean;
   failed: boolean;
   users: TileRuntime[];
@@ -129,19 +125,41 @@ interface FlyTarget {
   at?: [number, number];
 }
 
+interface FlightState {
+  startX: number;
+  startY: number;
+  targetX: number;
+  targetY: number;
+  startTime: number;
+  duration: number;
+}
+
 export interface MaiaCoelhoHandle {
   destroy: () => void;
 }
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
+function easeInOutQuad(t: number): number {
+  return t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+}
+
+function easeOutQuad(t: number): number {
+  return 1 - (1 - t) * (1 - t);
+}
+
+function hexRgba(hex: string): [number, number, number, number] {
+  let h = hex.trim().replace("#", "");
+  if (h.length === 3) h = h.replace(/./g, "$&$&");
+  const n = parseInt(h.slice(0, 6), 16) || 0;
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 255];
+}
+
 export function initMaiaCoelhoField(
   container: HTMLElement,
   baseConfig: MaiaCoelhoConfig = CONFIG,
   kit: MaiaCoelhoKit = KIT
 ): MaiaCoelhoHandle {
-  ensureGsapPlugins();
-
   const config: MaiaCoelhoConfig = { ...baseConfig };
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const stage = container.querySelector<HTMLElement>("[data-stage]")!;
@@ -169,16 +187,20 @@ export function initMaiaCoelhoField(
   let destroyed = false;
 
   const P = kit.palette;
-  const resolveFont = (cssVar: string, spec: FontSpec) => {
-    const val = getComputedStyle(document.documentElement)
-      .getPropertyValue(cssVar)
-      .trim();
-    return val ? `${val}, ${spec.fallback}` : fontStack(spec);
-  };
   const F = {
-    sans: resolveFont("--font-bricolage", kit.fonts.sans),
-    mono: resolveFont("--font-dm-mono", kit.fonts.mono),
+    sans: fontStack(kit.fonts.sans),
+    mono: fontStack(kit.fonts.mono),
   };
+  let fontsResolved = false;
+  function resolveLoadedFonts() {
+    if (fontsResolved) return;
+    fontsResolved = true;
+    const cs = getComputedStyle(document.documentElement);
+    const sansVar = cs.getPropertyValue("--font-bricolage").trim();
+    const monoVar = cs.getPropertyValue("--font-dm-mono").trim();
+    if (sansVar) F.sans = `${sansVar}, ${kit.fonts.sans.fallback}`;
+    if (monoVar) F.mono = `${monoVar}, ${kit.fonts.mono.fallback}`;
+  }
 
   const T = (key: string, vars?: Record<string, string>) =>
     fillTemplate(kit.copy[key] ?? key, vars);
@@ -189,63 +211,24 @@ export function initMaiaCoelhoField(
       .filter(Boolean);
   const coarse = matchMedia("(pointer: coarse)").matches;
 
-  let fontTimeout: ReturnType<typeof setTimeout> | undefined;
-  function loadFonts(): Promise<unknown> {
-    if (!document.fonts) return Promise.resolve();
-    const sansPrimary = F.sans.split(",")[0].trim();
-    const monoPrimary = F.mono.split(",")[0].trim();
-    const requests = [
-      ...kit.fonts.sans.weights.map((w) => `${w} 40px ${sansPrimary}`),
-      ...kit.fonts.mono.weights.map((w) => `${w} 16px ${monoPrimary}`),
-    ];
-    return Promise.race([
-      Promise.all([
-        document.fonts.ready,
-        ...requests.map((f) => document.fonts.load(f).catch(() => {})),
-      ]),
-      new Promise<void>((r) => {
-        fontTimeout = setTimeout(r, 2500);
-      }),
-    ])
-      .catch(() => {})
-      .finally(() => {
-        if (fontTimeout !== undefined) {
-          clearTimeout(fontTimeout);
-          fontTimeout = undefined;
-        }
-      });
-  }
-
-  let symbolArt: RasterizedSvg | null = null;
-  function loadArt(): Promise<void> {
-    return svgImage(kit.logo?.symbol, {
-      ink: P.ink,
-      accent: P.paper,
-    }).then((s) => {
-      if (!destroyed) symbolArt = s;
-    });
-  }
-
-  const logoHtml = () => {
-    const svg = parseSvg(kit.logo?.wordmark);
-    return svg
-      ? `<span class="logo-svg" role="img" aria-label="MaiaCoelho" style="aspect-ratio:${svg.w}/${svg.h}">${svg.markup}</span>`
-      : "<i>Maia</i>Coelho";
-  };
-
-  const markHtml = () => {
-    const sym = parseSvg(kit.logo?.symbol);
-    const symbol = sym
-      ? `<span class="logo-svg" style="aspect-ratio:${sym.w}/${sym.h}">${sym.markup}</span>`
-      : "<i>mc</i>";
-    return `<span class="mark__word">${logoHtml()}</span><span class="mark__symbol" aria-hidden="true">${symbol}</span>`;
-  };
-
   hint.textContent = T(coarse ? "hud.hintTouch" : "hud.hint");
-  const markEl = container.querySelector<HTMLElement>("[data-logo]");
-  if (markEl) markEl.innerHTML = markHtml();
 
-  const sound = createSound(kit.mix, { ambient: !reducedMotion });
+  // Lazy-loaded sound engine — zero audio code evaluated until user enables sound
+  let sound: SoundEngine | null = null;
+  let soundLoading: Promise<SoundEngine | null> | null = null;
+  function ensureSound(): Promise<SoundEngine | null> {
+    if (sound) return Promise.resolve(sound);
+    if (soundLoading) return soundLoading;
+    soundLoading = import("./sound")
+      .then(({ createSound }) => {
+        if (destroyed) return null;
+        sound = createSound(kit.mix, { ambient: !reducedMotion });
+        return sound;
+      })
+      .catch(() => null);
+    return soundLoading;
+  }
+
   const soundBtn = container.querySelector<HTMLButtonElement>("[data-sound]")!;
   const SOUND_KEY = "maiacoelho:sound";
   let soundOn = false;
@@ -253,56 +236,11 @@ export function initMaiaCoelhoField(
     soundOn = localStorage.getItem(SOUND_KEY) === "1";
   } catch {}
 
-  const bars = [...soundBtn.querySelectorAll<HTMLElement>(".eq i")];
-  const orbitDot = container.querySelector<HTMLElement>(".hint__pad span");
-  let loopsOn = false;
-
-  function animateEq() {
-    if (!loopsOn) return;
-    gsap.killTweensOf(bars);
-    if (!soundOn) {
-      gsap.to(bars, { scaleY: 0.18, duration: 0.3, ease: "power2.out" });
-      return;
-    }
-    for (const bar of bars) {
-      gsap.to(bar, {
-        scaleY: "random(0.25, 1)",
-        duration: gsap.utils.random(0.45, 0.85),
-        ease: "sine.inOut",
-        repeat: -1,
-        repeatRefresh: true,
-      });
-    }
-  }
-
   const showSound = () => {
     soundBtn.classList.toggle("is-on", soundOn);
     soundBtn.setAttribute("aria-pressed", String(soundOn));
-    animateEq();
   };
   showSound();
-
-  const mm = gsap.matchMedia();
-  mm.add("(prefers-reduced-motion: no-preference)", () => {
-    if (orbitDot) {
-      gsap
-        .timeline({
-          repeat: -1,
-          defaults: { duration: 0.8, ease: "sine.inOut" },
-        })
-        .to(orbitDot, { x: 5, y: 0 })
-        .to(orbitDot, { x: 0, y: 5 })
-        .to(orbitDot, { x: -5, y: 0 })
-        .to(orbitDot, { x: 0, y: 0 });
-    }
-    loopsOn = true;
-    animateEq();
-    return () => {
-      loopsOn = false;
-      gsap.killTweensOf(bars);
-      gsap.set(bars, { clearProps: "transform" });
-    };
-  });
 
   on(soundBtn, "click", () => {
     soundOn = !soundOn;
@@ -310,8 +248,13 @@ export function initMaiaCoelhoField(
       localStorage.setItem(SOUND_KEY, soundOn ? "1" : "0");
     } catch {}
     showSound();
-    if (soundOn) sound.enable();
-    else sound.disable();
+    if (soundOn) {
+      ensureSound().then((s) => {
+        if (!destroyed && soundOn) s?.enable();
+      });
+    } else {
+      sound?.disable();
+    }
   });
 
   const gestureEvents = ["pointerup", "click", "keydown"] as const;
@@ -324,60 +267,76 @@ export function initMaiaCoelhoField(
     const target = e.target as Element | null;
     if (target?.closest?.("[data-sound]")) return;
     if (!soundOn) return;
-    if (sound.running && !sound.musicPaused) {
+    if (sound?.running && !sound.musicPaused) {
       detachGesture();
       return;
     }
-    sound.enable();
-  };
-  for (const type of gestureEvents) {
-    window.addEventListener(type, firstGesture, true);
-  }
-  cleanups.push(detachGesture);
-
-  let renderer: THREE.WebGLRenderer;
-  try {
-    renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: "high-performance",
+    ensureSound().then((s) => {
+      if (!destroyed && soundOn) s?.enable();
     });
+  };
+  if (soundOn) {
+    for (const type of gestureEvents) {
+      window.addEventListener(type, firstGesture, true);
+    }
+    cleanups.push(detachGesture);
+  }
+
+  // Instant 2D Canvas renderer that upgrades seamlessly to WebGL on first user interaction
+  let renderer: FieldRenderer;
+  try {
+    renderer = createHybridFieldRenderer(
+      stage,
+      vertexShader,
+      fragmentShader,
+      config.segments,
+      {
+        onContextLost: () => {
+          stop();
+          container.classList.add("is-fallback");
+        },
+        onContextRestored: () => {
+          container.classList.remove("is-fallback");
+          renderer.markAllDirty();
+          dirty = true;
+          start();
+        },
+        onWebGLReady: () => {
+          dirty = true;
+        },
+      }
+    );
   } catch {
     container.classList.add("is-fallback");
-    loadFonts();
     return {
       destroy() {
         destroyed = true;
-        if (fontTimeout !== undefined) clearTimeout(fontTimeout);
         for (const fn of cleanups) fn();
-        mm.revert();
-        sound.destroy();
+        sound?.destroy();
         container.classList.remove("is-fallback");
       },
     };
   }
 
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const getDpr = () => {
+    const raw = window.devicePixelRatio || 1;
+    // Cap DPR slightly tighter on mobile/narrow viewports to keep software/mobile GPU fill silky fast
+    return Math.min(raw, coarse || window.innerWidth <= 640 ? 1.25 : 2);
+  };
+  renderer.setPixelRatio(getDpr());
   renderer.setClearColor(P.ink);
-  stage.appendChild(renderer.domElement);
-  const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera();
 
-  const shared = {
-    uView: { value: new THREE.Vector2(1, 1) },
-    uBend: { value: 0 },
-    uShift: { value: new THREE.Vector2() },
-    uRadius: { value: config.radius },
+  const shared: SharedUniforms = {
+    viewX: 1,
+    viewY: 1,
+    bend: 0,
+    shiftX: 0,
+    shiftY: 0,
+    radius: config.radius,
   };
 
-  const geometry = new THREE.PlaneGeometry(
-    1,
-    1,
-    config.segments,
-    config.segments
-  );
-  const textures = new Set<THREE.Texture>();
   const tiles: TileRuntime[] = [];
+  const drawList: TileDrawCall[] = [];
   let W = 1;
   let H = 1;
 
@@ -388,27 +347,29 @@ export function initMaiaCoelhoField(
   const cam = { x: 0, y: 0 };
   const vel = { x: 0, y: 0 };
   const prev = { x: 0, y: 0 };
-  let flight: gsap.core.Tween | null = null;
-  let contactCall: gsap.core.Tween | null = null;
+  let flight: FlightState | null = null;
+  let contactTimer: ReturnType<typeof setTimeout> | undefined;
   let dragging = false;
   let lastInput = -1e9;
   let now = 0;
   let dirty = true;
+
   const stopFlight = () => {
-    flight?.kill();
     flight = null;
-    contactCall?.kill();
-    contactCall = null;
+    if (contactTimer !== undefined) {
+      clearTimeout(contactTimer);
+      contactTimer = undefined;
+    }
   };
 
   function resize() {
-    const w = container.clientWidth;
-    const h = container.clientHeight;
+    const w = window.innerWidth || container.clientWidth;
+    const h = window.innerHeight || container.clientHeight;
     if (w <= 0 || h <= 0) return;
     vw = w;
     vh = h;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(vw, vh, false);
+    renderer.setPixelRatio(getDpr());
+    renderer.setSize(vw, vh);
     zoom = Math.max(config.minZoom, Math.min(1, vw / config.zoomRef));
     const heroW = config.colWidth * 2 + config.gap;
     if (vw < config.heroFillBelow) {
@@ -417,96 +378,212 @@ export function initMaiaCoelhoField(
     dirty = true;
   }
   resize();
-  const texScale = Math.min(
-    2,
-    Math.max(0.6, Math.min(window.devicePixelRatio || 1, 2) * zoom * 1.1)
-  );
 
-  const loader = new THREE.TextureLoader();
-  const clips = new Map<string, ClipEntry>();
-  for (const p of PROJECTS) {
-    const poster = loader.load(`${p.media}-poster.jpg`, () => {
+  const texScale = Math.min(1.5, Math.max(0.6, getDpr() * zoom * 1.1));
+
+  // Solid 1x1 placeholder textures matching tile backgrounds (instant first paint)
+  const solidInk = renderer.createSolidTexture(hexRgba(P.ink));
+  const solidInk2 = renderer.createSolidTexture(hexRgba(P.ink2));
+  const solidPaper = renderer.createSolidTexture(hexRgba(P.paper));
+  const solidSignal = renderer.createSolidTexture(hexRgba(P.signal));
+  const solidHero = renderer.createSolidTexture([20, 20, 20, 255]);
+
+  function placeholderFor(spec: PlacedTile): GLTexture {
+    switch (spec.kind) {
+      case "hero":
+        return solidHero;
+      case "svcHead":
+      case "contact":
+        return solidSignal;
+      case "email":
+        return solidPaper;
+      case "service": {
+        const s = spec.data as ServiceItem;
+        return s.n === "02" || s.n === "03" ? solidInk2 : solidPaper;
+      }
+      case "caption":
+        return solidInk;
+      case "filler": {
+        const v = (spec.data as number) % 5;
+        if (v === 0) return solidInk;
+        if (v === 1) return solidSignal;
+        if (v === 2) return solidInk2;
+        return solidPaper;
+      }
+      default:
+        return solidInk2;
+    }
+  }
+
+  // Video frame callback helper — avoids redundant GPU uploads between video frames
+  function bindVideoFrameTracking(
+    video: HTMLVideoElement,
+    tex: GLTexture,
+    isActive: () => boolean
+  ) {
+    const rVFC = (
+      video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      }
+    ).requestVideoFrameCallback;
+    if (typeof rVFC !== "function") return;
+    const onFrame = () => {
+      if (destroyed || !isActive()) return;
+      tex.videoFramePending = true;
       dirty = true;
+      rVFC.call(video, onFrame);
+    };
+    rVFC.call(video, onFrame);
+  }
+
+  // Project video clips — posters load lazily (on-screen first); .webm videos defer until user interaction or calm idle
+  const clips = new Map<string, ClipEntry>();
+  let videosUnlocked = false;
+  let videoUnlockTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function loadPoster(clip: ClipEntry) {
+    if (clip.posterRequested || clip.posterLoaded) return;
+    clip.posterRequested = true;
+    const img = new Image();
+    img.decoding = "async";
+    const applyImg = () => {
+      if (destroyed) return;
+      clip.posterLoaded = true;
+      const tex = renderer.createImageTexture(img, true);
+      clip.poster = tex;
+      if (!clip.live) {
+        for (const t of clip.users) {
+          t.u.uMap = tex;
+          t.u.uMap2 = tex;
+        }
+      }
+      dirty = true;
+    };
+    img.src = `${clip.project.media}-poster.webp`;
+    if (typeof img.decode === "function") {
+      img.decode().then(applyImg, () => {
+        if (img.complete && img.naturalWidth > 0) applyImg();
+      });
+    } else {
+      img.onload = applyImg;
+    }
+  }
+
+  function attachClipVideo(clip: ClipEntry) {
+    if (clip.videoAttached || clip.failed || reducedMotion) return;
+    clip.videoAttached = true;
+    const v = document.createElement("video");
+    if (v.canPlayType("video/webm") === "") {
+      clip.failed = true;
+      return;
+    }
+    v.muted = true;
+    v.loop = true;
+    v.playsInline = true;
+    v.preload = "none";
+    v.setAttribute("muted", "");
+    v.setAttribute("playsinline", "");
+    const s = document.createElement("source");
+    s.src = `${clip.project.media}.webm`;
+    s.type = "video/webm";
+    v.appendChild(s);
+
+    clip.video = v;
+    clip.videoTex = renderer.createVideoTexture(v);
+
+    const onPlaying = () => {
+      if (destroyed) return;
+      clip.live = true;
+      if (clip.videoTex) {
+        clip.videoTex.needsUpload = true;
+        for (const t of clip.users) t.u.uMap = clip.videoTex;
+        bindVideoFrameTracking(v, clip.videoTex, () => clip.live && !v.paused);
+        dirty = true;
+      }
+    };
+    const onErr = () => {
+      clip.failed = true;
+      clip.live = false;
+      for (const t of clip.users) t.u.uMap = clip.poster;
+      dirty = true;
+    };
+    v.addEventListener("playing", onPlaying);
+    v.addEventListener("error", onErr);
+    s.addEventListener("error", onErr);
+    cleanups.push(() => {
+      v.removeEventListener("playing", onPlaying);
+      v.removeEventListener("error", onErr);
+      s.removeEventListener("error", onErr);
     });
-    textures.add(poster);
-    const clip: ClipEntry = {
+  }
+
+  for (const p of PROJECTS) {
+    clips.set(p.id, {
       project: p,
-      poster,
+      poster: solidHero,
+      posterLoaded: false,
+      posterRequested: false,
       video: null,
       videoTex: null,
+      videoAttached: false,
       live: false,
       failed: false,
       users: [],
-    };
-    if (!reducedMotion) {
-      const v = document.createElement("video");
-      if (v.canPlayType("video/webm") === "") {
-        clip.failed = true;
-      } else {
-        v.muted = true;
-        v.loop = true;
-        v.playsInline = true;
-        v.preload = "metadata";
-        v.setAttribute("muted", "");
-        v.setAttribute("playsinline", "");
-        const s = document.createElement("source");
-        s.src = `${p.media}.webm`;
-        s.type = "video/webm";
-        v.appendChild(s);
-
-        clip.video = v;
-        clip.videoTex = new THREE.VideoTexture(v);
-        clip.videoTex.minFilter = THREE.LinearFilter;
-        clip.videoTex.generateMipmaps = false;
-        textures.add(clip.videoTex);
-
-        const onPlaying = () => {
-          clip.live = true;
-          if (clip.videoTex) {
-            for (const t of clip.users) t.u.uMap.value = clip.videoTex;
-            dirty = true;
-          }
-        };
-        const onErr = () => {
-          clip.failed = true;
-          clip.live = false;
-          for (const t of clip.users) t.u.uMap.value = clip.poster;
-          dirty = true;
-        };
-        v.addEventListener("playing", onPlaying);
-        v.addEventListener("error", onErr);
-        s.addEventListener("error", onErr);
-        cleanups.push(() => {
-          v.removeEventListener("playing", onPlaying);
-          v.removeEventListener("error", onErr);
-          s.removeEventListener("error", onErr);
-        });
-      }
-    }
-    clips.set(p.id, clip);
+    });
   }
 
+  const unlockInteractive = () => {
+    renderer.upgradeToWebGL();
+    if (videosUnlocked || destroyed || reducedMotion) return;
+    videosUnlocked = true;
+    if (videoUnlockTimer !== undefined) {
+      clearTimeout(videoUnlockTimer);
+      videoUnlockTimer = undefined;
+    }
+    dirty = true;
+  };
+  const unlockVideos = () => {
+    if (videosUnlocked || destroyed || reducedMotion) return;
+    videosUnlocked = true;
+    if (videoUnlockTimer !== undefined) {
+      clearTimeout(videoUnlockTimer);
+      videoUnlockTimer = undefined;
+    }
+    dirty = true;
+  };
+
+  for (const evName of ["pointerdown", "pointermove", "wheel", "keydown", "touchstart"] as const) {
+    on(window, evName, unlockInteractive, { passive: true, once: true });
+  }
+  // Also unlock portfolio clips gently after idle so passive viewers still see live motion
+  videoUnlockTimer = setTimeout(unlockVideos, 5500);
+  cleanups.push(() => {
+    if (videoUnlockTimer !== undefined) {
+      clearTimeout(videoUnlockTimer);
+      videoUnlockTimer = undefined;
+    }
+  });
+
+  // Canvas tile drawing utilities (no mipmaps needed since texScale matches display pixel density)
   function canvasTile(
     w: number,
     h: number,
     draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
-  ) {
+  ): CanvasTileEntry {
     const c = document.createElement("canvas");
-    c.width = Math.round(w * texScale);
-    c.height = Math.round(h * texScale);
+    c.width = Math.max(1, Math.round(w * texScale));
+    c.height = Math.max(1, Math.round(h * texScale));
     const ctx = c.getContext("2d")!;
     ctx.scale(texScale, texScale);
     draw(ctx, w, h);
-    const tex = new THREE.CanvasTexture(c);
-    tex.anisotropy = 4;
-    textures.add(tex);
+    const tex = renderer.createCanvasTexture(c, false);
     const redraw = () => {
       ctx.setTransform(texScale, 0, 0, texScale, 0, 0);
       ctx.clearRect(0, 0, w, h);
       draw(ctx, w, h);
-      tex.needsUpdate = true;
+      tex.needsUpload = true;
     };
-    return { tex, redraw, ctx };
+    return { tex, redraw };
   }
 
   const fnt = (weight: number, size: number, fam: string) =>
@@ -667,6 +744,8 @@ export function initMaiaCoelhoField(
     minute: "2-digit",
     hour12: false,
   });
+
+  let symbolArt: RasterizedSvg | null = null;
 
   const DRAW = {
     intro(ctx: CanvasRenderingContext2D, w: number, h: number) {
@@ -1193,21 +1272,14 @@ export function initMaiaCoelhoField(
   let heroTile: TileRuntime | null = null;
   let clockTile: (() => void) | null = null;
   let lastClock = "";
-  let revealTween: gsap.core.Tween | null = null;
 
-  const heroIntroPlaceholder = new THREE.DataTexture(
-    new Uint8Array([20, 20, 20, 255]),
-    1,
-    1
-  );
-  heroIntroPlaceholder.needsUpdate = true;
-  textures.add(heroIntroPlaceholder);
-
+  // Hero intro still + optimized 960x540@30fps video
   const heroIntro: {
     video: HTMLVideoElement | null;
-    videoTex: THREE.VideoTexture | null;
-    stillTex: THREE.Texture | null;
-    frozenTex: THREE.Texture | null;
+    videoTex: GLTexture | null;
+    stillTex: GLTexture | null;
+    stillRequested: boolean;
+    frozenTex: GLTexture | null;
     active: boolean;
     live: boolean;
     ended: boolean;
@@ -1215,30 +1287,34 @@ export function initMaiaCoelhoField(
     video: null,
     videoTex: null,
     stillTex: null,
+    stillRequested: false,
     frozenTex: null,
     active: false,
     live: false,
     ended: true,
   };
 
-  if (kit.logo?.heroIntroStill) {
-    const sTex = loader.load(
-      kit.logo.heroIntroStill,
-      () => {
-        dirty = true;
-      },
-      undefined,
-      () => {
-        heroIntro.stillTex = null;
-        textures.delete(sTex);
-        sTex.dispose();
-        dirty = true;
-      }
-    );
-    sTex.minFilter = THREE.LinearFilter;
-    sTex.anisotropy = 4;
-    textures.add(sTex);
+  function ensureHeroStill() {
+    if (heroIntro.stillRequested || !kit.logo?.heroIntroStill) return;
+    heroIntro.stillRequested = true;
+    const img = new Image();
+    img.decoding = "async";
+    const sTex = renderer.createImageTexture(img, true);
     heroIntro.stillTex = sTex;
+    img.onload = () => {
+      if (destroyed) return;
+      sTex.needsUpload = true;
+      if (heroTile && (!heroIntro.live || heroIntro.ended) && !heroIntro.frozenTex) {
+        heroTile.u.uMap = sTex;
+      }
+      dirty = true;
+    };
+    img.onerror = () => {
+      if (heroIntro.stillTex === sTex) heroIntro.stillTex = null;
+      renderer.disposeTexture(sTex);
+      dirty = true;
+    };
+    img.src = kit.logo.heroIntroStill;
   }
 
   function releaseHeroVideo() {
@@ -1250,13 +1326,12 @@ export function initMaiaCoelhoField(
       heroIntro.video = null;
     }
     if (heroIntro.videoTex) {
-      textures.delete(heroIntro.videoTex);
-      heroIntro.videoTex.dispose();
+      renderer.disposeTexture(heroIntro.videoTex);
       heroIntro.videoTex = null;
     }
   }
 
-  function captureHeroLastFrame(): THREE.Texture | null {
+  function captureHeroLastFrame(): GLTexture | null {
     const v = heroIntro.video;
     if (v && v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) {
       try {
@@ -1266,13 +1341,7 @@ export function initMaiaCoelhoField(
         const cctx = c.getContext("2d");
         if (cctx) {
           cctx.drawImage(v, 0, 0, c.width, c.height);
-          const tex = new THREE.CanvasTexture(c);
-          tex.minFilter = THREE.LinearFilter;
-          tex.anisotropy = 4;
-          tex.generateMipmaps = false;
-          tex.needsUpdate = true;
-          textures.add(tex);
-          return tex;
+          return renderer.createCanvasTexture(c, false);
         }
       } catch {}
     }
@@ -1293,22 +1362,28 @@ export function initMaiaCoelhoField(
       !useStillFallback && v && v.videoWidth > 0 && v.videoHeight > 0
         ? v.videoWidth / v.videoHeight
         : 16 / 9;
+    if (useStillFallback) ensureHeroStill();
     const frozen = useStillFallback
       ? heroIntro.stillTex
-      : captureHeroLastFrame() ?? heroIntro.stillTex;
+      : captureHeroLastFrame() ?? (ensureHeroStill(), heroIntro.stillTex);
     releaseHeroVideo();
 
     if (frozen) {
       heroIntro.frozenTex = frozen;
       if (heroTile) {
-        heroTile.u.uAspect.value = aspect;
-        heroTile.u.uMap.value = frozen;
+        heroTile.u.uAspect = aspect;
+        heroTile.u.uMap = frozen;
         dirty = true;
       }
     }
   }
 
-  if (kit.logo?.heroIntroVideo && !reducedMotion) {
+  function initHeroMedia() {
+    if (!kit.logo?.heroIntroVideo || reducedMotion) {
+      ensureHeroStill();
+      return;
+    }
+
     const v = document.createElement("video");
     v.muted = true;
     v.loop = false;
@@ -1317,13 +1392,8 @@ export function initMaiaCoelhoField(
     v.setAttribute("muted", "");
     v.setAttribute("playsinline", "");
     v.src = kit.logo.heroIntroVideo;
-    v.load();
 
-    const vTex = new THREE.VideoTexture(v);
-    vTex.minFilter = THREE.LinearFilter;
-    vTex.generateMipmaps = false;
-    textures.add(vTex);
-
+    const vTex = renderer.createVideoTexture(v);
     heroIntro.video = v;
     heroIntro.videoTex = vTex;
     heroIntro.active = true;
@@ -1334,9 +1404,15 @@ export function initMaiaCoelhoField(
       heroIntro.live = true;
       if (heroTile && heroIntro.videoTex) {
         if (v.videoWidth > 0 && v.videoHeight > 0) {
-          heroTile.u.uAspect.value = v.videoWidth / v.videoHeight;
+          heroTile.u.uAspect = v.videoWidth / v.videoHeight;
         }
-        heroTile.u.uMap.value = heroIntro.videoTex;
+        heroIntro.videoTex.needsUpload = true;
+        heroTile.u.uMap = heroIntro.videoTex;
+        bindVideoFrameTracking(
+          v,
+          heroIntro.videoTex,
+          () => heroIntro.active && !heroIntro.ended && !v.paused
+        );
         dirty = true;
       }
     };
@@ -1353,23 +1429,11 @@ export function initMaiaCoelhoField(
       v.removeEventListener("ended", onEnded);
       v.removeEventListener("error", onError);
     });
-  }
 
-  function startHeroIntro() {
-    const v = heroIntro.video;
-    if (!v || !heroIntro.active || heroIntro.ended) return;
-    try {
-      v.currentTime = 0;
-    } catch {}
-    if (v.readyState >= 2 && heroTile && heroIntro.videoTex) {
-      heroIntro.live = true;
-      if (v.videoWidth > 0 && v.videoHeight > 0) {
-        heroTile.u.uAspect.value = v.videoWidth / v.videoHeight;
-      }
-      heroTile.u.uMap.value = heroIntro.videoTex;
-    }
     v.play().catch(() => {
       if (destroyed || heroIntro.ended) return;
+      // Autoplay blocked: show the crisp still immediately, retry video on first gesture
+      ensureHeroStill();
       const retry = () => {
         detachIntroRetry?.();
         detachIntroRetry = null;
@@ -1424,66 +1488,103 @@ export function initMaiaCoelhoField(
     }
   }
 
-  function build() {
-    if (destroyed) return;
-    for (const spec of pack()) {
-      let map: THREE.Texture;
-      let map2: THREE.Texture | null = null;
-      let aspect = spec.w / spec.h;
-      let redraw: (() => void) | null = null;
+  // Deduplicated caption texture caches (normal & lazy hot-hover state)
+  const captionCache = new Map<string, CanvasTileEntry>();
+  const hotCaptionCache = new Map<string, CanvasTileEntry>();
 
-      if (spec.kind === "hero") {
-        map = heroIntro.active
-          ? heroIntro.live && heroIntro.videoTex
-            ? heroIntro.videoTex
-            : heroIntroPlaceholder
-          : heroIntro.frozenTex ?? heroIntro.stillTex ?? heroIntroPlaceholder;
-        aspect = 16 / 9;
-      } else if (spec.kind === "video") {
-        const clip = clips.get(spec.project!.id)!;
-        map = clip.live && clip.videoTex ? clip.videoTex : clip.poster;
-        aspect = spec.project!.aspect;
-      } else {
-        const t = canvasTile(spec.w, spec.h, (ctx, w, h) =>
-          drawSpec(spec, ctx, w, h)
+  function ensureHotCaption(tile: TileRuntime) {
+    if (tile.kind !== "caption" || tile.hotBuilt || !tile.project) return;
+    tile.hotBuilt = true;
+    const key = tile.captionKey!;
+    let entry = hotCaptionCache.get(key);
+    if (!entry) {
+      entry = canvasTile(tile.w, tile.h, (ctx, w, h) =>
+        DRAW.caption(ctx, w, h, tile.project!, true)
+      );
+      hotCaptionCache.set(key, entry);
+    }
+    tile.u.uMap2 = entry.tex;
+    tile.u.uAlt = 1;
+    dirty = true;
+  }
+
+  function buildCanvasForTile(tile: TileRuntime) {
+    if (tile.canvasBuilt || tile.kind === "hero" || tile.kind === "video") return;
+    tile.canvasBuilt = true;
+    if (tile.kind === "caption" && tile.project) {
+      const key = tile.captionKey!;
+      let entry = captionCache.get(key);
+      if (!entry) {
+        entry = canvasTile(tile.w, tile.h, (ctx, w, h) =>
+          DRAW.caption(ctx, w, h, tile.project!, false)
         );
-        map = t.tex;
-        redraw = t.redraw;
-        if (spec.kind === "caption") {
-          map2 = canvasTile(spec.w, spec.h, (ctx, w, h) =>
-            DRAW.caption(ctx, w, h, spec.project!, true)
-          ).tex;
-        }
+        captionCache.set(key, entry);
       }
+      tile.canvasEntry = entry;
+      tile.u.uMap = entry.tex;
+      if (!tile.hotBuilt) tile.u.uMap2 = entry.tex;
+    } else {
+      const entry = canvasTile(tile.w, tile.h, (ctx, w, h) =>
+        drawSpec(tile, ctx, w, h)
+      );
+      tile.canvasEntry = entry;
+      tile.u.uMap = entry.tex;
+      tile.u.uMap2 = entry.tex;
+      if (tile.kind === "clock") {
+        clockTile = entry.redraw;
+        lastClock = clock.format(new Date());
+      }
+    }
+    dirty = true;
+  }
 
-      const own: TileUniforms = {
-        uMap: { value: map },
-        uSize: { value: new THREE.Vector2(spec.w, spec.h) },
-        uAspect: { value: aspect },
-        uHover: { value: 0 },
-        uReveal: { value: reducedMotion ? 1 : 0 },
-        uZoom: { value: spec.kind === "video" ? 1 : 0 },
-        uMap2: { value: map2 ?? map },
-        uAlt: { value: map2 ? 1 : 0 },
-      };
+  // Build tile layout immediately (<0.5ms), paint Frame 1 instantly with solid placeholders + hero still + on-screen posters
+  let revealStartTime = performance.now() / 1000;
+  let fontsReady = false;
+
+  function initTiles() {
+    for (const spec of pack()) {
+      const aspect =
+        spec.kind === "hero"
+          ? 16 / 9
+          : spec.kind === "video"
+            ? spec.project!.aspect
+            : spec.w / spec.h;
+      const map =
+        spec.kind === "video"
+          ? clips.get(spec.project!.id)!.poster
+          : placeholderFor(spec);
 
       const tile: TileRuntime = {
         ...spec,
         cx: spec.x + spec.w / 2,
         cy: spec.y + spec.h / 2,
-        meshes: [],
         copies: [],
-        u: own,
+        u: {
+          uMap: map,
+          uMap2: map,
+          uAlt: 0,
+          uSizeX: spec.w,
+          uSizeY: spec.h,
+          uAspect: aspect,
+          uHover: 0,
+          uReveal: reducedMotion || spec.kind === "hero" ? 1 : 0,
+          uZoom: spec.kind === "video" ? 1 : 0,
+        },
         hover: 0,
         pulse: 0,
         onScreen: false,
+        revealDelay: 0,
+        revealDur: 0.45,
+        canvasBuilt: false,
+        canvasEntry: null,
+        captionKey:
+          spec.kind === "caption" && spec.project
+            ? `${spec.project.id}:${spec.w}`
+            : undefined,
       };
       tiles.push(tile);
       if (spec.kind === "video") clips.get(spec.project!.id)!.users.push(tile);
-      if (spec.kind === "clock") {
-        clockTile = redraw;
-        lastClock = clock.format(new Date());
-      }
     }
 
     const hero = (heroTile = tiles.find((t) => t.kind === "hero") ?? null);
@@ -1491,45 +1592,116 @@ export function initMaiaCoelhoField(
       cam.x = prev.x = hero.cx;
       cam.y = prev.y = hero.cy;
       if (!reducedMotion) {
-        const delayOf = (t: TileRuntime) =>
-          0.15 + Math.hypot(t.cx - hero.cx, t.cy - hero.cy) / 2600;
-        revealTween = gsap.to(
-          tiles.map((t) => t.u.uReveal),
-          {
-            value: 1,
-            duration: 0.9,
-            ease: "power2.out",
-            delay: (i: number) => delayOf(tiles[i]),
+        revealStartTime = performance.now() / 1000;
+        for (const t of tiles) {
+          if (t === hero) {
+            t.u.uReveal = 1;
+            t.revealDelay = 0;
+            t.revealDur = 0;
+          } else {
+            t.revealDelay = Math.min(
+              0.28,
+              Math.hypot(t.cx - hero.cx, t.cy - hero.cy) / 4800
+            );
+            t.revealDur = 0.45;
           }
-        );
+        }
       }
-      startHeroIntro();
+      initHeroMedia();
     }
     dirty = true;
   }
 
-  Promise.all([loadFonts(), loadArt()]).then(build);
+  initTiles();
 
-  function makeMesh(tile: TileRuntime) {
-    const material = new THREE.ShaderMaterial({
-      vertexShader,
-      fragmentShader,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      side: THREE.FrontSide,
-      uniforms: {
-        ...tile.u,
-        uOffset: { value: new THREE.Vector2() },
-        ...shared,
-      },
-    });
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.frustumCulled = false;
-    scene.add(mesh);
-    tile.meshes.push(mesh);
-    return mesh;
+  // Time-sliced progressive canvas builder (draws 1 tile per macrotask so no frame exceeds 50ms)
+  let pendingSliceTimer: ReturnType<typeof setTimeout> | undefined;
+  let offscreenIdleStarted = false;
+  function scheduleCanvasBuild(includeOffscreen = false) {
+    if (destroyed || pendingSliceTimer !== undefined) return;
+    pendingSliceTimer = setTimeout(() => {
+      pendingSliceTimer = undefined;
+      if (destroyed) return;
+      resolveLoadedFonts();
+      let target: TileRuntime | null = null;
+
+      // Always prioritize tiles currently visible on screen
+      for (const t of tiles) {
+        if (t.canvasBuilt || t.kind === "hero" || t.kind === "video") continue;
+        if (t.onScreen) {
+          target = t;
+          break;
+        }
+      }
+      // Only build off-screen tiles once explicitly allowed (after idle / interaction)
+      if (!target && (includeOffscreen || offscreenIdleStarted)) {
+        for (const t of tiles) {
+          if (t.canvasBuilt || t.kind === "hero" || t.kind === "video") continue;
+          target = t;
+          break;
+        }
+      }
+
+      if (target) {
+        buildCanvasForTile(target);
+        dirty = true;
+        scheduleCanvasBuild(includeOffscreen);
+      }
+    }, 8);
   }
+
+  const offscreenTimer = setTimeout(() => {
+    offscreenIdleStarted = true;
+    if (fontsReady && !destroyed) scheduleCanvasBuild(true);
+  }, 4500);
+
+  cleanups.push(() => {
+    clearTimeout(offscreenTimer);
+    if (pendingSliceTimer !== undefined) {
+      clearTimeout(pendingSliceTimer);
+      pendingSliceTimer = undefined;
+    }
+  });
+
+  // Load fonts & symbol SVG asynchronously; redraw only already-built canvas tiles if fonts arrive later
+  let fontTimeout: ReturnType<typeof setTimeout> | undefined;
+  function loadFontsAndArt() {
+    const artPromise = svgImage(kit.logo?.symbol, {
+      ink: P.ink,
+      accent: P.paper,
+    }).then((s) => {
+      if (destroyed) return;
+      symbolArt = s;
+      // Redraw any symbol filler tile if already built
+      for (const t of tiles) {
+        if (t.kind === "filler" && (t.data as number) % 5 === 1 && t.canvasEntry) {
+          t.canvasEntry.redraw();
+          dirty = true;
+        }
+      }
+    });
+
+    const fontPromise = document.fonts
+      ? Promise.race([
+          document.fonts.ready,
+          new Promise<void>((r) => {
+            fontTimeout = setTimeout(r, 1200);
+          }),
+        ]).finally(() => {
+          if (fontTimeout !== undefined) {
+            clearTimeout(fontTimeout);
+            fontTimeout = undefined;
+          }
+        })
+      : Promise.resolve();
+
+    Promise.all([fontPromise, artPromise]).then(() => {
+      if (destroyed) return;
+      fontsReady = true;
+      scheduleCanvasBuild();
+    });
+  }
+  loadFontsAndArt();
 
   const wrapD = (d: number, size: number) => d - size * Math.round(d / size);
   const viewW = () => vw / zoomEff;
@@ -1570,24 +1742,23 @@ export function initMaiaCoelhoField(
       cam.x = prev.x = tx;
       cam.y = prev.y = ty;
       dirty = true;
-      sound.sweep(0.5);
+      sound?.sweep(0.5);
       return 0;
     }
     const d = Math.min(
       config.flyMaxDuration,
       config.flyDuration * Math.max(1, Math.sqrt(dist / diag()))
     );
-    flight?.kill();
-    flight = gsap.to(cam, {
-      x: tx,
-      y: ty,
+    flight = {
+      startX: cam.x,
+      startY: cam.y,
+      targetX: tx,
+      targetY: ty,
+      startTime: now,
       duration: d,
-      ease: "power2.inOut",
-      onComplete: () => {
-        flight = null;
-      },
-    });
-    sound.sweep(d);
+    };
+    sound?.sweep(d);
+    dirty = true;
     return d;
   }
 
@@ -1656,8 +1827,11 @@ export function initMaiaCoelhoField(
 
   function fly(name: string) {
     if (!tiles.length) return;
-    contactCall?.kill();
-    contactCall = null;
+    unlockInteractive();
+    if (contactTimer !== undefined) {
+      clearTimeout(contactTimer);
+      contactTimer = undefined;
+    }
     if (name === "work") {
       const p = PROJECTS[workIndex];
       workCount.textContent = `${pad2(workIndex + 1)}/${pad2(PROJECTS.length)}`;
@@ -1684,28 +1858,20 @@ export function initMaiaCoelhoField(
     }
     const d = flyTo(nearest(anchors(name)));
     if (name === "contact") {
-      contactCall = gsap.delayedCall(d * 0.7, openContact);
+      contactTimer = setTimeout(() => {
+        contactTimer = undefined;
+        if (!destroyed) openContact();
+      }, d * 700);
     }
   }
 
   let sheetOpen = false;
   let lastFocus: Element | null = null;
-  let sheetTl: gsap.core.Timeline | null = null;
-  let titleSplit: SplitText | null = null;
-  let copyTl: gsap.core.Timeline | null = null;
+  let sheetCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
   let sheetOpenedAt = 0;
 
   const sheetPanel = sheet.querySelector<HTMLElement>(".sheet__panel")!;
-  const sheetBackdrop = sheet.querySelector<HTMLElement>(".sheet__backdrop")!;
-  const phoneMq = matchMedia("(max-width: 640px)");
-  const offstage = () =>
-    phoneMq.matches
-      ? { xPercent: 0, x: 0, yPercent: 100, y: 16 }
-      : { xPercent: 100, x: 24, yPercent: 0, y: 0 };
-  const onstage = { xPercent: 0, x: 0, yPercent: 0, y: 0 };
-  const sheetDur = reducedMotion ? 0 : 0.65;
-  gsap.set(sheetPanel, offstage());
-  gsap.set(sheetBackdrop, { opacity: 0 });
 
   function releaseSheetMedia() {
     const v = sheetBody.querySelector("video");
@@ -1717,66 +1883,22 @@ export function initMaiaCoelhoField(
     }
   }
 
-  function revealSheetContent(tl: gsap.core.Timeline) {
-    titleSplit?.revert();
-    titleSplit = null;
-    if (reducedMotion) return;
-    const h2 = sheetBody.querySelector("h2");
-    const rest = sheetBody.querySelectorAll(
-      ".sheet__media, .sheet__kicker, .sheet__desc, dl, .sheet__cta, .sheet__mail, .copy, .sheet__small, .sheet__privacy"
-    );
-    if (h2) {
-      titleSplit = SplitText.create(h2, { type: "lines", mask: "lines" });
-      const split = titleSplit;
-      tl.from(
-        split.lines,
-        { yPercent: 105, duration: 0.8, ease: "maiacoelho", stagger: 0.07 },
-        0.18
-      ).add(() => {
-        if (titleSplit === split) {
-          split.revert();
-          titleSplit = null;
-        }
-      });
-    }
-    tl.from(
-      rest,
-      {
-        autoAlpha: 0,
-        y: 18,
-        duration: 0.6,
-        ease: "power2.out",
-        stagger: 0.04,
-        clearProps: "opacity,visibility,transform",
-      },
-      0.24
-    );
-  }
-
   function openSheet(html: string, cls?: string) {
-    contactCall?.kill();
-    contactCall = null;
-    titleSplit?.revert();
-    titleSplit = null;
+    if (contactTimer !== undefined) {
+      clearTimeout(contactTimer);
+      contactTimer = undefined;
+    }
+    if (sheetCloseTimer !== undefined) {
+      clearTimeout(sheetCloseTimer);
+      sheetCloseTimer = undefined;
+    }
     releaseSheetMedia();
     if (!sheetOpen) {
       lastFocus = document.activeElement;
-      sound.swoosh(true);
+      sound?.swoosh(true);
     }
     sheetBody.innerHTML = html;
     sheet.classList.toggle("sheet--contact", cls === "contact");
-    if (!sheetOpen && !sheetTl?.isActive()) gsap.set(sheetPanel, offstage());
-    sheetTl?.kill();
-    sheetTl = gsap
-      .timeline()
-      .set(sheet, { visibility: "visible" })
-      .to(sheetBackdrop, { opacity: 1, duration: 0.45, ease: "none" }, 0)
-      .to(
-        sheetPanel,
-        { ...onstage, duration: sheetDur, ease: "maiacoelho" },
-        0
-      );
-    revealSheetContent(sheetTl);
     sheet.classList.add("is-open");
     sheet.setAttribute("aria-hidden", "false");
     sheetOpen = true;
@@ -1792,7 +1914,7 @@ export function initMaiaCoelhoField(
   function closeSheet() {
     if (!sheetOpen) return;
     sheetOpen = false;
-    sound.swoosh(false);
+    sound?.swoosh(false);
 
     const active = document.activeElement as HTMLElement | null;
     if (active && sheet.contains(active)) {
@@ -1812,23 +1934,17 @@ export function initMaiaCoelhoField(
     sheet.setAttribute("aria-hidden", "true");
     sheetBody.querySelector("video")?.pause();
 
-    sheetTl?.kill();
-    sheetTl = gsap
-      .timeline({
-        onComplete: () => {
-          gsap.set(sheet, { visibility: "hidden" });
-          titleSplit?.revert();
-          titleSplit = null;
+    if (sheetCloseTimer !== undefined) clearTimeout(sheetCloseTimer);
+    sheetCloseTimer = setTimeout(
+      () => {
+        sheetCloseTimer = undefined;
+        if (!sheetOpen && !destroyed) {
           releaseSheetMedia();
           sheetBody.innerHTML = "";
-        },
-      })
-      .to(sheetBackdrop, { opacity: 0, duration: 0.45, ease: "none" }, 0)
-      .to(
-        sheetPanel,
-        { ...offstage(), duration: sheetDur, ease: "maiacoelho" },
-        0
-      );
+        }
+      },
+      reducedMotion ? 0 : 660
+    );
 
     if (heroIntro.active && !heroIntro.ended && !document.hidden) {
       heroIntro.video?.play().catch(() => {});
@@ -1841,8 +1957,8 @@ export function initMaiaCoelhoField(
     const i = PROJECTS.indexOf(p) + 1;
     const mediaBase = escHtml(p.media);
     const media = reducedMotion
-      ? `<img src="${mediaBase}-poster.jpg" alt="" />`
-      : `<video muted loop playsinline autoplay preload="metadata" poster="${mediaBase}-poster.jpg"><source src="${mediaBase}.webm" type="video/webm" /></video>`;
+      ? `<img src="${mediaBase}-poster.webp" alt="" />`
+      : `<video muted loop playsinline autoplay preload="metadata" poster="${mediaBase}-poster.webp"><source src="${mediaBase}.webm" type="video/webm" /></video>`;
     const mediaClass =
       p.aspect < 1 ? "sheet__media sheet__media--portrait" : "sheet__media";
     const href = safeUrl(p.url);
@@ -1895,39 +2011,13 @@ export function initMaiaCoelhoField(
     } else {
       fallback();
     }
-    sound.chime();
-    const [idle, done] = btn.querySelectorAll<HTMLElement>(
-      ".copy__label > span"
-    );
-    const ink = btn.querySelector<HTMLElement>(".copy__ink");
-    const dur = reducedMotion ? 0 : 0.45;
-    const swap = { duration: dur, ease: "maiacoelho" };
-    copyTl?.kill();
-    copyTl = gsap
-      .timeline()
-      .add(() => btn.classList.add("is-copied"))
-      .fromTo(
-        ink,
-        { scaleX: 0, opacity: 1 },
-        { scaleX: 1, duration: reducedMotion ? 0 : 0.5, ease: "maiacoelho" },
-        0
-      )
-      .fromTo(
-        idle,
-        { yPercent: 0, opacity: 1 },
-        { yPercent: -120, opacity: 0, ...swap },
-        0
-      )
-      .fromTo(
-        done,
-        { yPercent: 120, opacity: 0 },
-        { yPercent: 0, opacity: 1, ...swap },
-        0
-      )
-      .add(() => btn.classList.remove("is-copied"), 2.2)
-      .to(ink, { opacity: 0, duration: 0.3, ease: "none" }, 2.2)
-      .to(idle, { yPercent: 0, opacity: 1, ...swap }, 2.2)
-      .to(done, { yPercent: 120, opacity: 0, ...swap }, 2.2);
+    sound?.chime();
+    btn.classList.add("is-copied");
+    if (copyResetTimer !== undefined) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = undefined;
+      btn.classList.remove("is-copied");
+    }, 2200);
   }
 
   on(sheet, "click", (e) => {
@@ -2039,7 +2129,7 @@ export function initMaiaCoelhoField(
     stage.classList.remove("is-dragging");
     if (quick && e.type === "pointerup") {
       const hit = tileAt(e.clientX, e.clientY);
-      if (hit) sound.tap();
+      if (hit) sound?.tap();
       activate(hit);
     }
   }
@@ -2076,26 +2166,30 @@ export function initMaiaCoelhoField(
     if (t) aimEl.innerHTML = aimHtml(t);
   }
 
-  const labelX = gsap.quickTo(label, "x", { duration: 0.25, ease: "power3.out" });
-  const labelY = gsap.quickTo(label, "y", { duration: 0.25, ease: "power3.out" });
+  // Smooth cursor label following (replaces gsap.quickTo)
+  const labelPos = { x: -999, y: -999, tx: -999, ty: -999, active: false };
 
   function setHover(t: TileRuntime | null, x = 0, y = 0) {
     const appearing = !!t && !hovered;
     if (t !== hovered) {
-      if (t) sound.tick();
+      if (t) sound?.tick();
       hovered = t;
       stage.classList.toggle("is-link", !!t);
       label.classList.toggle("is-on", !!t);
       if (t) label.innerHTML = labelHtml(t);
     }
-    if (!t) return;
-    if (appearing || reducedMotion) {
-      labelX(x + 18, x + 18);
-      labelY(y + 18, y + 18);
+    if (!t) {
+      labelPos.active = false;
       return;
     }
-    labelX(x + 18);
-    labelY(y + 18);
+    labelPos.active = true;
+    labelPos.tx = x + 18;
+    labelPos.ty = y + 18;
+    if (appearing || reducedMotion) {
+      labelPos.x = labelPos.tx;
+      labelPos.y = labelPos.ty;
+      label.style.transform = `translate3d(${labelPos.x}px, ${labelPos.y}px, 0)`;
+    }
   }
 
   function updateHover() {
@@ -2182,7 +2276,7 @@ export function initMaiaCoelhoField(
       const t = centreTile();
       if (!t) return;
       e.preventDefault();
-      sound.tap();
+      sound?.tap();
       activate(t);
       return;
     }
@@ -2214,19 +2308,7 @@ export function initMaiaCoelhoField(
     on(b, "click", fn);
   }
 
-  on(window, "resize", resize);
-
-  on(renderer.domElement, "webglcontextlost", (e) => {
-    e.preventDefault();
-    stop();
-    container.classList.add("is-fallback");
-  });
-  on(renderer.domElement, "webglcontextrestored", () => {
-    container.classList.remove("is-fallback");
-    for (const t of textures) t.needsUpdate = true;
-    dirty = true;
-    start();
-  });
+  on(window, "resize", resize, { passive: true });
 
   const clockSec = new Intl.DateTimeFormat("en-GB", {
     timeZone: "America/Sao_Paulo",
@@ -2245,28 +2327,29 @@ export function initMaiaCoelhoField(
     }
   };
   updateClock();
-  const clockTimer = setInterval(updateClock, 250);
+  const clockTimer = setInterval(updateClock, 1000);
 
+  let rafId = 0;
   let running = false;
   let last = performance.now();
   let frame = 0;
   const sv = { x: 0, y: 0 };
+  let lastOutX = "";
+  let lastOutY = "";
 
   const fmt = (v: number) => {
     const r = Math.round(v);
     return (r < 0 ? "−" : "+") + String(Math.abs(r) % 10000).padStart(4, "0");
   };
 
-  function tick() {
-    const t = performance.now();
+  function tick(t: number) {
+    if (!running || destroyed) return;
+    rafId = requestAnimationFrame(tick);
+
     const dt = Math.max(0, Math.min(0.05, (t - last) / 1000));
     last = Math.max(last, t);
     now += dt;
     frame++;
-    if (!tiles.length) {
-      renderer.render(scene, camera);
-      return;
-    }
 
     if (pending.x || pending.y) {
       cam.x -= pending.x / zoomEff;
@@ -2277,6 +2360,13 @@ export function initMaiaCoelhoField(
 
     if (flight) {
       lastInput = now;
+      const elapsed = now - flight.startTime;
+      const p = flight.duration > 0 ? Math.min(1, elapsed / flight.duration) : 1;
+      const e = easeInOutQuad(p);
+      cam.x = flight.startX + (flight.targetX - flight.startX) * e;
+      cam.y = flight.startY + (flight.targetY - flight.startY) * e;
+      dirty = true;
+      if (p >= 1) flight = null;
     } else if (!dragging && !reducedMotion && !sheetOpen) {
       if (keys.size) {
         let kx = 0;
@@ -2322,19 +2412,23 @@ export function initMaiaCoelhoField(
     const speedS = (Math.hypot(sv.x, sv.y) * zoom) / Math.max(1, vw, vh);
     const speed = reducedMotion ? 0 : speedS;
     zoomEff = zoom * (1 - Math.min(speed * config.speedZoom, 0.1));
-    shared.uView.value.set(vw / 2 / zoomEff, vh / 2 / zoomEff);
-    const bend = Math.min(speed * config.bend, config.maxBend, 0.4);
-    shared.uBend.value = bend;
+    shared.viewX = vw / 2 / zoomEff;
+    shared.viewY = vh / 2 / zoomEff;
+    shared.bend = Math.min(speed * config.bend, config.maxBend, 0.4);
     const sl = Math.hypot(sv.x, sv.y) || 1;
     const sh = Math.min(speed * config.rgbShift, config.maxShift);
-    shared.uShift.value.set((sv.x / sl) * sh, (-sv.y / sl) * sh);
+    shared.shiftX = (sv.x / sl) * sh;
+    shared.shiftY = (-sv.y / sl) * sh;
     const moving = speed > 0.0005;
 
-    const grow = 1 / (1 - 2 * Math.min(config.maxBend, 0.4));
-    const zMin = zoom * 0.9;
-    const hw = (vw / zMin) * (0.5 + config.cullMargin) * grow + C2;
-    const hh = (vh / zMin) * (0.5 + config.cullMargin) * grow + C2;
+    const curGrow = 1 / (1 - 2 * Math.min(shared.bend, 0.4));
+    const margin = moving ? config.cullMargin : 0.05;
+    const hw = (vw / zoomEff) * (0.5 + margin) * curGrow;
+    const hh = (vh / zoomEff) * (0.5 + margin) * curGrow;
     let animating = false;
+    const secNow = t / 1000;
+
+    drawList.length = 0;
 
     for (const tile of tiles) {
       const dx = tile.cx - cam.x;
@@ -2355,23 +2449,51 @@ export function initMaiaCoelhoField(
         ) {
           const x = dx + kx * W;
           const y = dy + ky * H;
-          const mesh = tile.meshes[n] ?? makeMesh(tile);
-          mesh.visible = true;
-          mesh.material.uniforms.uOffset.value.set(x, y);
           tile.copies.push([x, y]);
+          drawList.push({ u: tile.u, x, y });
           n++;
         }
       }
-      for (let i = n; i < tile.meshes.length; i++) {
-        tile.meshes[i].visible = false;
-      }
       tile.onScreen = n > 0;
-      if (tile.u.uReveal.value < 1) animating = true;
+
+      // Lazy-load posters for on-screen video tiles immediately
+      if (tile.onScreen && tile.kind === "video" && tile.project) {
+        const clip = clips.get(tile.project.id);
+        if (clip && !clip.posterRequested) loadPoster(clip);
+      }
+
+      // Trigger progressive canvas build if an unbuilt tile enters view after fonts loaded
+      if (tile.onScreen && fontsReady && !tile.canvasBuilt && tile.kind !== "hero" && tile.kind !== "video") {
+        scheduleCanvasBuild();
+      }
+
+      // Smooth reveal progression without GSAP
+      if (tile.u.uReveal < 1) {
+        const el = secNow - revealStartTime - tile.revealDelay;
+        if (el > 0) {
+          const p = tile.revealDur > 0 ? Math.min(1, el / tile.revealDur) : 1;
+          tile.u.uReveal = easeOutQuad(p);
+        }
+        if (tile.u.uReveal < 1) animating = true;
+      }
     }
 
     fieldMoving = !!flight || dragging || speedS > 0.05;
     updateHover();
     updateAim();
+
+    if (labelPos.active) {
+      const la = 1 - Math.exp(-dt * 18);
+      if (
+        Math.abs(labelPos.tx - labelPos.x) > 0.2 ||
+        Math.abs(labelPos.ty - labelPos.y) > 0.2
+      ) {
+        labelPos.x += (labelPos.tx - labelPos.x) * la;
+        labelPos.y += (labelPos.ty - labelPos.y) * la;
+        label.style.transform = `translate3d(${labelPos.x}px, ${labelPos.y}px, 0)`;
+      }
+    }
+
     const lit = hovered ?? aimed;
     for (const tile of tiles) {
       tile.pulse = Math.max(0, tile.pulse - dt);
@@ -2381,22 +2503,33 @@ export function initMaiaCoelhoField(
         (lit?.project && lit.project === tile.project)
           ? 1
           : 0;
+      if (target > 0 && tile.kind === "caption" && !tile.hotBuilt) {
+        ensureHotCaption(tile);
+      }
       tile.hover += (target - tile.hover) * (1 - 0.85 ** (dt * 60));
       if (Math.abs(target - tile.hover) > 0.002) animating = true;
-      tile.u.uHover.value = tile.hover;
+      tile.u.uHover = tile.hover;
     }
 
-    if (frame % 3 === 0) sound.motion(reducedMotion ? 0 : speedS);
+    if (frame % 3 === 0) sound?.motion(reducedMotion ? 0 : speedS);
 
     if (frame % 10 === 0) {
-      for (const clip of clips.values()) {
-        if (!clip.video || clip.failed) continue;
-        const want =
-          !sheetOpen &&
-          !document.hidden &&
-          clip.users.some((tl) => tl.onScreen);
-        if (want && clip.video.paused) clip.video.play().catch(() => {});
-        else if (!want && !clip.video.paused) clip.video.pause();
+      if (videosUnlocked) {
+        for (const clip of clips.values()) {
+          if (clip.failed) continue;
+          const want =
+            !sheetOpen &&
+            !document.hidden &&
+            clip.users.some((tl) => tl.onScreen);
+          if (want) {
+            if (!clip.videoAttached) attachClipVideo(clip);
+            if (clip.video && clip.video.paused) {
+              clip.video.play().catch(() => {});
+            }
+          } else if (clip.video && !clip.video.paused) {
+            clip.video.pause();
+          }
+        }
       }
       const c = clock.format(new Date());
       if (clockTile && c !== lastClock) {
@@ -2404,20 +2537,48 @@ export function initMaiaCoelhoField(
         clockTile();
         dirty = true;
       }
-      outX.textContent = fmt(cam.x / 10);
-      outY.textContent = fmt(-cam.y / 10);
-    }
-
-    let clipPlaying = false;
-    for (const c of clips.values()) {
-      if (c.live && c.video && !c.video.paused) {
-        clipPlaying = true;
-        break;
+      const fx = fmt(cam.x / 10);
+      const fy = fmt(-cam.y / 10);
+      if (fx !== lastOutX) {
+        lastOutX = fx;
+        outX.textContent = fx;
+      }
+      if (fy !== lastOutY) {
+        lastOutY = fy;
+        outY.textContent = fy;
       }
     }
-    const playing = heroIntro.active || clipPlaying;
-    if (moving || animating || playing || dirty) {
-      renderer.render(scene, camera);
+
+    // Only treat video as needing redraw when a live playing video actually has a new frame
+    let videoNeedsDraw = false;
+    if (
+      heroIntro.active &&
+      heroIntro.live &&
+      heroIntro.video &&
+      !heroIntro.video.paused &&
+      heroIntro.videoTex &&
+      (heroIntro.videoTex.videoFramePending ||
+        heroIntro.video.currentTime !== heroIntro.videoTex.lastVideoTime)
+    ) {
+      videoNeedsDraw = true;
+    } else if (videosUnlocked) {
+      for (const c of clips.values()) {
+        if (
+          c.live &&
+          c.video &&
+          !c.video.paused &&
+          c.videoTex &&
+          (c.videoTex.videoFramePending ||
+            c.video.currentTime !== c.videoTex.lastVideoTime)
+        ) {
+          videoNeedsDraw = true;
+          break;
+        }
+      }
+    }
+
+    if (moving || animating || videoNeedsDraw || dirty) {
+      renderer.render(shared, drawList);
       dirty = false;
     }
   }
@@ -2426,12 +2587,15 @@ export function initMaiaCoelhoField(
     if (!running) {
       running = true;
       last = performance.now();
-      gsap.ticker.add(tick);
+      rafId = requestAnimationFrame(tick);
     }
   }
   function stop() {
     running = false;
-    gsap.ticker.remove(tick);
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
   }
 
   on(document, "visibilitychange", () => {
@@ -2447,7 +2611,7 @@ export function initMaiaCoelhoField(
         heroIntro.video?.play().catch(() => {});
       }
     }
-    sound.setHidden(document.hidden);
+    sound?.setHidden(document.hidden);
   });
   start();
 
@@ -2458,31 +2622,27 @@ export function initMaiaCoelhoField(
         clearTimeout(fontTimeout);
         fontTimeout = undefined;
       }
+      if (contactTimer !== undefined) {
+        clearTimeout(contactTimer);
+        contactTimer = undefined;
+      }
+      if (sheetCloseTimer !== undefined) {
+        clearTimeout(sheetCloseTimer);
+        sheetCloseTimer = undefined;
+      }
+      if (copyResetTimer !== undefined) {
+        clearTimeout(copyResetTimer);
+        copyResetTimer = undefined;
+      }
       stop();
       clearInterval(clockTimer);
       for (const fn of cleanups) fn();
-      mm.revert();
-      for (const tw of [
-        flight,
-        revealTween,
-        contactCall,
-        sheetTl,
-        copyTl,
-      ]) {
-        tw?.kill();
-      }
-      gsap.killTweensOf([cam, label]);
-      titleSplit?.revert();
-      titleSplit = null;
       sheetOpen = false;
       sheet.classList.remove("is-open");
       sheet.setAttribute("aria-hidden", "true");
       releaseSheetMedia();
       sheetBody.innerHTML = "";
-      gsap.set([sheet, sheetPanel, sheetBackdrop, label], {
-        clearProps: "all",
-      });
-      sound.destroy();
+      sound?.destroy();
       soundBtn.classList.remove("is-on");
       releaseHeroVideo();
       for (const c of clips.values()) {
@@ -2492,19 +2652,7 @@ export function initMaiaCoelhoField(
         c.video.replaceChildren();
         c.video.load();
       }
-      for (const t of tiles) {
-        for (const m of t.meshes) {
-          scene.remove(m);
-          m.material.dispose();
-        }
-        t.meshes.length = 0;
-      }
-      for (const tex of textures) tex.dispose();
-      textures.clear();
-      geometry.dispose();
-      renderer.forceContextLoss();
       renderer.dispose();
-      renderer.domElement.remove();
       container.classList.remove("is-fallback");
     },
   };
