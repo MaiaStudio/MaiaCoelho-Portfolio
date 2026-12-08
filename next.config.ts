@@ -20,6 +20,7 @@ const ZONES = [
   { path: "/vivahype", origin: process.env.ZONE_VIVAHYPE_URL ?? "https://vivahype.vercel.app" },
   { path: "/frogtape", origin: process.env.ZONE_FROGTAPE_URL ?? "https://frogtape.vercel.app" },
   { path: "/riverhawks", origin: process.env.ZONE_RIVERHAWKS_URL ?? "https://riverhawks.vercel.app" },
+  { path: "/breakthrough", origin: process.env.ZONE_BREAKTHROUGH_URL ?? "https://breakthrough-xi.vercel.app" },
 ];
 
 const nextConfig: NextConfig = {
