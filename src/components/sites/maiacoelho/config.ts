@@ -151,6 +151,8 @@ export const KIT: MaiaCoelhoKit = {
     "work.line1": "Work we're",
     "work.line2": "proud of.",
     "caption.year": "{year}  ↗",
+    "project.riverhawks.desc":
+      "A concept redesign for a college and its athletics department, the Umpqua River Hawks.\n\nWe modernized the layout and improved the information hierarchy, making the site more fluid—both in terms of navigation and the presentation of information.",
     "project.awaken-bakery.desc":
       "A redesign project, making the 100% gluten-free bakery more modern and welcoming.",
     "project.iron-physique.desc":
@@ -227,6 +229,15 @@ export const KIT: MaiaCoelhoKit = {
 };
 
 export const PROJECTS: ProjectItem[] = [
+  {
+    id: "riverhawks",
+    title: "River Hawks",
+    url: "https://maiacoelho.design/riverhawks",
+    year: "2026",
+    role: "Website Redesign",
+    media: "/sites/maiacoelho/media/riverhawks",
+    aspect: 2416 / 1440,
+  },
   {
     id: "awaken-bakery",
     title: "Awaken Bakery",

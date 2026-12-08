@@ -116,6 +116,14 @@ const jsonLd = {
       hasPart: [
         {
           "@type": "CreativeWork",
+          name: "River Hawks",
+          url: "https://maiacoelho.design/riverhawks",
+          dateCreated: "2026",
+          description:
+            "A concept redesign for a college and its athletics department, the Umpqua River Hawks. We modernized the layout and improved the information hierarchy, making the site more fluid—both in terms of navigation and the presentation of information.",
+        },
+        {
+          "@type": "CreativeWork",
           name: "Awaken Bakery",
           url: "https://maiacoelho.design/awaken",
           dateCreated: "2026",

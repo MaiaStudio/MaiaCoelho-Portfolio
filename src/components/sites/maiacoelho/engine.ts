@@ -1205,9 +1205,9 @@ export function initMaiaCoelhoField(
     videoUnit("iron-physique", 1),
     one("email", 200),
     videoUnit("frogtape", 1),
-    videoUnit("awaken-bakery", 2),
+    videoUnit("riverhawks", 2),
     videoUnit("iron-physique", 2),
-    videoUnit("frogtape", 1),
+    videoUnit("riverhawks", 1),
   ];
 
   function pack(): PlacedTile[] {

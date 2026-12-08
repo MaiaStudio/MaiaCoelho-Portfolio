@@ -107,7 +107,7 @@ export function MaiaCoelhoExperience() {
             <button type="button" data-fly="work">
               <span data-t="hud.work">Work</span>{" "}
               <span className="hud__count" data-work-count="">
-                01/04
+                01/05
               </span>
             </button>
             <button type="button" data-fly="contact" data-t="hud.contact">
@@ -193,6 +193,18 @@ export function MaiaCoelhoExperience() {
         </section>
         <section>
           <h2>Work</h2>
+          <h3>
+            <a
+              href="https://maiacoelho.design/riverhawks"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              River Hawks
+            </a>
+          </h3>
+          <p>
+            A concept redesign for a college and its athletics department, the Umpqua River Hawks. We modernized the layout and improved the information hierarchy, making the site more fluid—both in terms of navigation and the presentation of information. Website Redesign. 2026.
+          </p>
           <h3>
             <a
               href="https://maiacoelho.design/awaken"
