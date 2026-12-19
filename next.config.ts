@@ -21,6 +21,7 @@ const ZONES = [
   { path: "/frogtape", origin: process.env.ZONE_FROGTAPE_URL ?? "https://frogtape.vercel.app" },
   { path: "/riverhawks", origin: process.env.ZONE_RIVERHAWKS_URL ?? "https://riverhawks.vercel.app" },
   { path: "/breakthrough", origin: process.env.ZONE_BREAKTHROUGH_URL ?? "https://breakthrough-xi.vercel.app" },
+  { path: "/motion", origin: process.env.ZONE_MOTION_URL ?? "https://maiacoelho-motion.vercel.app" },
 ];
 
 const nextConfig: NextConfig = {
